@@ -32,6 +32,47 @@ def search(query, model, client, top_k=TOP_K):
 
     return results.points
 
+def multi_query_search(
+    queries,
+    model,
+    client,
+    top_k_per_query=3
+):
+    """
+    Search Qdrant separately for multiple queries,
+    merge the results, and remove duplicate chunks.
+    """
+
+    all_results = []
+    seen_chunks = set()
+
+    for query in queries:
+
+        results = search(
+            query,
+            model,
+            client,
+            top_k=top_k_per_query
+        )
+
+        for result in results:
+
+            chunk_id = result.payload["chunk_id"]
+
+            if chunk_id in seen_chunks:
+                continue
+
+            seen_chunks.add(chunk_id)
+            all_results.append(result)
+
+    # Highest similarity score first
+    all_results.sort(
+        key=lambda result: result.score,
+        reverse=True
+    )
+
+    return all_results
+
 
 def format_results(results):
     formatted_results = []
@@ -40,7 +81,7 @@ def format_results(results):
         payload = result.payload
 
         formatted_results.append({
-            "rank": rank,
+            "source_id": rank,
             "score": result.score,
             "text": payload["text"],
             "paper": payload["paper"],
@@ -55,14 +96,16 @@ if __name__ == "__main__":
     model = load_embedding_model()
     client = get_qdrant_client()
 
-    query = input("\nEnter your research question: ")
-
-    results = search(
-        query,
+    queries = [
+        "What is RETRO and how does retrieval improve language model performance?",
+        "What is LLaMA and how was it trained?"
+    ]
+    results = multi_query_search(
+        queries,
         model,
-        client
+        client,
+        top_k_per_query=3
     )
-
     formatted_results = format_results(results)
 
     print("\n" + "=" * 80)
@@ -70,7 +113,7 @@ if __name__ == "__main__":
     print("=" * 80)
 
     for result in formatted_results:
-        print(f"\nRank: {result['rank']}")
+        print(f"\nRank: {result['source_id']}")
         print(f"Score: {result['score']:.4f}")
         print(f"Paper: {result['paper']}")
         print(f"Page: {result['page']}")

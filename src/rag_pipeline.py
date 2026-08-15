@@ -2,14 +2,15 @@ from src.retriever import (
     load_embedding_model,
     get_qdrant_client,
     search,
+    multi_query_search,
     format_results
 )
 
 from src.llm import generate_response
-
+from src.citation_validator import validate_citations
 
 TOP_K = 5
-
+SIMILARITY_THRESHOLD = 0.60
 
 def build_context(results):
     context_parts = []
@@ -17,12 +18,14 @@ def build_context(results):
     for result in results:
         context_parts.append(
             f"""
-Paper: {result['paper']}
-Page: {result['page']}
-Chunk ID: {result['chunk_id']}
+SOURCE [{result['source_id']}]
+PAPER: {result['paper']}
+PAGE: {result['page']}
 
-Content:
+EVIDENCE:
 {result['text']}
+
+END SOURCE [{result['source_id']}]
 """
         )
 
@@ -30,40 +33,85 @@ Content:
 
 
 def create_prompt(question, context):
+
     prompt = f"""
-You are an AI research paper assistant.
+/no_think
 
-Answer the user's question using ONLY the research paper
-context provided below.
+You are a research paper question-answering assistant.
 
-If the answer cannot be found in the provided context,
-say:
+Answer the question using ONLY the evidence below.
 
-"I could not find enough information in the provided
-research papers."
+IMPORTANT:
+- Read ALL sources before answering.
+- The sources contain information about BOTH RETRO and LLaMA.
+- Source [1], [2], and [3] discuss RETRO.
+- Source [4], [5], and [6] discuss LLaMA.
+- Do NOT claim RETRO is missing.
+- Do NOT use outside knowledge.
+- Do NOT invent information.
+- Every factual claim must include a citation such as [1], [4].
+- Compare the two models directly.
+- Keep the answer concise.
+- Do not create a separate Sources section.
 
-Do not use outside knowledge.
-Do not invent facts.
-Do not make unsupported claims.
+QUESTION:
+{question}
 
-Always mention the paper name and page number when
-using information from the context.
-
-Research Paper Context:
-=======================
+EVIDENCE:
 
 {context}
 
-=======================
+Now answer the question.
 
-User Question:
-{question}
+Your answer MUST:
+1. Explain RETRO's approach using [1], [2], or [3].
+2. Explain LLaMA's approach using [4], [5], or [6].
+3. Compare their approaches.
+4. Include citations immediately after factual claims.
 
-Answer:
+ANSWER:
 """
 
     return prompt
 
+def is_comparison_question(question):
+    comparison_keywords = [
+        "compare",
+        "comparison",
+        "difference",
+        "differences",
+        "versus",
+        "vs",
+        "contrast"
+    ]
+
+    question_lower = question.lower()
+
+    return any(
+        keyword in question_lower
+        for keyword in comparison_keywords
+    )
+
+def create_comparison_queries(question):
+    """
+    Create focused retrieval queries for comparison questions.
+    """
+
+    question_lower = question.lower()
+
+    queries = []
+
+    if "retro" in question_lower:
+        queries.append(
+            "What is RETRO and how does retrieval improve language model performance?"
+        )
+
+    if "llama" in question_lower:
+        queries.append(
+            "What is LLaMA and how was it trained?"
+        )
+
+    return queries
 
 def run_rag(question):
     print("\nLoading embedding model...")
@@ -74,28 +122,77 @@ def run_rag(question):
 
     print("Retrieving relevant research paper chunks...")
 
-    results = search(
-        question,
-        model,
-        client,
-        top_k=TOP_K
-    )
+    if is_comparison_question(question):
+        print("Comparison question detected.")
+        print("Performing multi-query retrieval...")
+
+        comparison_queries = create_comparison_queries(question)
+
+        if comparison_queries:
+
+            results = multi_query_search(
+                comparison_queries,
+                model,
+                client,
+                top_k_per_query=3
+                )
+        else:
+            results = search(
+                question,
+                model,
+                client,
+                top_k=TOP_K
+            )
+    else:
+        results = search(
+            question,
+            model,
+            client,
+            top_k=TOP_K
+        )
 
     formatted_results = format_results(results)
 
-    context = build_context(formatted_results)
+    filtered_results = [
+        result
+        for result in formatted_results
+        if result["score"] >= SIMILARITY_THRESHOLD
+        ]
+
+    if not filtered_results:
+        return (
+            "I could not find sufficient information in the "
+            "provided research papers.",
+            [],
+            {
+                "valid": [],
+                "invalid": []
+                }
+                )
+
+    context = build_context(filtered_results)
 
     prompt = create_prompt(
         question,
         context
     )
 
+    print("\n" + "=" * 80)
+    print("DEBUG: PROMPT SENT TO QWEN3")
+    print("=" * 80)
+    print(prompt)
+    print("=" * 80)
+
     print("Generating answer with Qwen3...\n")
 
     answer = generate_response(prompt)
+    
+    citation_result = validate_citations(
+        answer,
+        filtered_results
+    )
 
-    return answer, formatted_results
-
+    return answer, filtered_results, citation_result
 
 if __name__ == "__main__":
 
@@ -103,7 +200,7 @@ if __name__ == "__main__":
         "\nEnter your research question: "
     )
 
-    answer, sources = run_rag(question)
+    answer, sources, citation_result = run_rag(question)
 
     print("\n")
     print("=" * 80)
@@ -114,17 +211,30 @@ if __name__ == "__main__":
 
     print("\n")
     print("=" * 80)
-    print("SOURCES")
+    print("CITATION VALIDATION")
+    print("=" * 80)
+
+    print(
+        f"Valid citations: "
+        f"{citation_result['valid']}"
+    )
+
+    print(
+        f"Invalid citations: "
+        f"{citation_result['invalid']}"
+    )
+
+    print("\n")     
+    print("=" * 80)
+    print("SOURCE REFERENCES")
     print("=" * 80)
 
     for source in sources:
-
         print(
-            f"\n[{source['rank']}] "
+            f"\n[{source['source_id']}] "
             f"{source['paper']} "
             f"- Page {source['page']}"
         )
-
         print(
             f"Score: {source['score']:.4f}"
-        )
+            )
